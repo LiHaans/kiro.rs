@@ -200,6 +200,16 @@ curl http://127.0.0.1:8990/v1/messages \
 | `activePool429CooldownSecs` | number | `60` | 触发 429 后的冷却时间（秒） |
 | `activePoolTarget429Rate` | number | `0.1` | 目标 429 比例（用于运维观测） |
 
+### 活跃账号池策略启用/回滚
+
+启用（默认开启）：
+1. 确认 `activePoolEnabled: true`，从较小的 `activePoolMax` 开始逐步放量。
+2. 观察 429/延迟后，再逐步提升 `activePoolMax` 与阈值参数。
+
+回滚（快速恢复旧逻辑）：
+1. 设置 `activePoolEnabled: false`。
+2. 重启服务，恢复单账号（current_id）选择逻辑。
+
 ### credentials.json
 
 支持单对象格式（向后兼容）或数组格式（多凭据）。
