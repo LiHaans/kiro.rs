@@ -1044,6 +1044,14 @@ impl MultiTokenManager {
         if active_ids.len() > max_active {
             active_ids.truncate(max_active);
         }
+
+        active_ids.sort_by_key(|id| {
+            entries
+                .iter()
+                .find(|e| e.id == *id)
+                .map(|e| e.credentials.priority)
+                .unwrap_or(u32::MAX)
+        });
     }
 
     /// 尝试使用指定凭据获取有效 Token
