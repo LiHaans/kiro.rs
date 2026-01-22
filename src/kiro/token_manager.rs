@@ -389,6 +389,12 @@ struct CredentialEntry {
     disabled_reason: Option<DisabledReason>,
     /// 429 冷却截止时间
     cooldown_until: Option<Instant>,
+    /// 请求计数（运行时）
+    request_count: u64,
+    /// 429 计数（运行时）
+    rate_limited_count: u64,
+    /// 冷却次数（运行时）
+    cooldown_count: u64,
 }
 
 /// 禁用原因
@@ -483,6 +489,8 @@ pub struct MultiTokenManager {
 
 /// 每个凭据最大 API 调用失败次数
 const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;
+/// 请求日志采样间隔
+const REQUEST_LOG_SAMPLE_EVERY: u64 = 100;
 
 /// API 调用上下文
 ///
@@ -557,6 +565,9 @@ impl MultiTokenManager {
                     disabled: false,
                     disabled_reason: None,
                     cooldown_until: None,
+                    request_count: 0,
+                    rate_limited_count: 0,
+                    cooldown_count: 0,
                 }
             })
             .collect();
@@ -655,10 +666,23 @@ impl MultiTokenManager {
         // 保存现有凭据的运行时状态
         let existing_states: std::collections::HashMap<
             u64,
-            (u32, bool, Option<DisabledReason>, Option<Instant>),
+            (u32, bool, Option<DisabledReason>, Option<Instant>, u64, u64, u64),
         > = entries
             .iter()
-            .map(|e| (e.id, (e.failure_count, e.disabled, e.disabled_reason, e.cooldown_until)))
+            .map(|e| {
+                (
+                    e.id,
+                    (
+                        e.failure_count,
+                        e.disabled,
+                        e.disabled_reason,
+                        e.cooldown_until,
+                        e.request_count,
+                        e.rate_limited_count,
+                        e.cooldown_count,
+                    ),
+                )
+            })
             .collect();
 
         // 移除已删除的凭据
@@ -672,10 +696,18 @@ impl MultiTokenManager {
                     entry.credentials = cred;
                 } else {
                     // 添加新凭据，尝试恢复之前的状态（如果有）
-                    let (failure_count, disabled, disabled_reason, cooldown_until) = existing_states
+                    let (
+                        failure_count,
+                        disabled,
+                        disabled_reason,
+                        cooldown_until,
+                        request_count,
+                        rate_limited_count,
+                        cooldown_count,
+                    ) = existing_states
                         .get(&id)
                         .copied()
-                        .unwrap_or((0, false, None, None));
+                        .unwrap_or((0, false, None, None, 0, 0, 0));
 
                     entries.push(CredentialEntry {
                         id,
@@ -684,6 +716,9 @@ impl MultiTokenManager {
                         disabled,
                         disabled_reason,
                         cooldown_until,
+                        request_count,
+                        rate_limited_count,
+                        cooldown_count,
                     });
                 }
             }
@@ -785,6 +820,22 @@ impl MultiTokenManager {
         }
     }
 
+    fn record_request_for(&self, id: u64) {
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.request_count += 1;
+            if entry.request_count % REQUEST_LOG_SAMPLE_EVERY == 0 {
+                tracing::info!(
+                    "凭据 #{} 请求计数: {}, 429 计数: {}, 冷却次数: {}",
+                    id,
+                    entry.request_count,
+                    entry.rate_limited_count,
+                    entry.cooldown_count
+                );
+            }
+        }
+    }
+
     fn maybe_scale_active_pool(&self, in_flight: usize) {
         if !self.config.active_pool_enabled {
             return;
@@ -860,12 +911,17 @@ impl MultiTokenManager {
     fn apply_active_target(&self) {
         let mut entries = self.entries.lock();
         let mut active_ids = self.active_ids.lock();
+        let before = active_ids.len();
         Self::sync_active_pool(
             &mut active_ids,
             &mut entries,
             self.active_target.load(Ordering::Relaxed),
             self.active_pool_max,
         );
+        let after = active_ids.len();
+        if after != before {
+            tracing::info!("活跃账号池规模变更: {} -> {}", before, after);
+        }
     }
 
     /// 判断是否处于过载状态
@@ -1072,6 +1128,7 @@ impl MultiTokenManager {
             // 尝试获取/刷新 Token
             match self.try_ensure_token(id, &credentials).await {
                 Ok(ctx) => {
+                    self.record_request_for(ctx.id);
                     return Ok(ctx);
                 }
                 Err(e) => {
@@ -1337,6 +1394,8 @@ impl MultiTokenManager {
         let cooldown = std::time::Duration::from_secs(cooldown_secs);
         let mut entries = self.entries.lock();
         if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.rate_limited_count += 1;
+            entry.cooldown_count += 1;
             entry.cooldown_until = Some(Instant::now() + cooldown);
             tracing::warn!(
                 "凭据 #{} 触发 429 限流，冷却 {} 秒",
@@ -1718,6 +1777,9 @@ impl MultiTokenManager {
                 disabled: false,
                 disabled_reason: None,
                 cooldown_until: None,
+                request_count: 0,
+                rate_limited_count: 0,
+                cooldown_count: 0,
             });
 
             let mut active_ids = self.active_ids.lock();
