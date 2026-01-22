@@ -454,6 +454,14 @@ pub struct MultiTokenManager {
     is_multiple_format: bool,
     /// 存储后端（可选，用于异步持久化）
     storage: Option<std::sync::Arc<dyn crate::kiro::storage::CredentialStorage>>,
+    /// 活跃账号池最小值
+    active_pool_min: usize,
+    /// 活跃账号池最大值
+    active_pool_max: usize,
+    /// 活跃账号池 ID 列表
+    active_ids: Mutex<Vec<u64>>,
+    /// 活跃账号池轮询游标
+    active_cursor: Mutex<usize>,
 }
 
 /// 每个凭据最大 API 调用失败次数
@@ -543,6 +551,17 @@ impl MultiTokenManager {
             .map(|e| e.id)
             .unwrap_or(0);
 
+        let active_pool_min = config.active_pool_min.max(1);
+        let active_pool_max = config.active_pool_max.max(active_pool_min);
+
+        let mut available: Vec<&CredentialEntry> = entries.iter().filter(|e| !e.disabled).collect();
+        available.sort_by_key(|e| e.credentials.priority);
+        let active_ids: Vec<u64> = available
+            .into_iter()
+            .take(active_pool_min)
+            .map(|e| e.id)
+            .collect();
+
         let manager = Self {
             config,
             proxy,
@@ -552,6 +571,10 @@ impl MultiTokenManager {
             credentials_path,
             is_multiple_format,
             storage: None,
+            active_pool_min,
+            active_pool_max,
+            active_ids: Mutex::new(active_ids),
+            active_cursor: Mutex::new(0),
         };
 
         // 如果有新分配的 ID 或新生成的 machineId，立即持久化到配置文件
@@ -642,6 +665,17 @@ impl MultiTokenManager {
             }
         }
 
+        // 更新活跃账号池（移除无效账号，补足最小活跃数）
+        {
+            let mut active_ids = self.active_ids.lock();
+            Self::sync_active_pool(
+                &mut active_ids,
+                &mut entries,
+                self.active_pool_min,
+                self.active_pool_max,
+            );
+        }
+
         tracing::info!("凭据已热更新，当前共 {} 个", entries.len());
     }
 
@@ -693,13 +727,32 @@ impl MultiTokenManager {
 
             let (id, credentials) = {
                 let mut entries = self.entries.lock();
-                let current_id = *self.current_id.lock();
+                let mut active_ids = self.active_ids.lock();
+                Self::sync_active_pool(
+                    &mut active_ids,
+                    &mut entries,
+                    self.active_pool_min,
+                    self.active_pool_max,
+                );
 
-                // 找到当前凭据
-                if let Some(entry) = entries.iter().find(|e| e.id == current_id && !e.disabled) {
-                    (entry.id, entry.credentials.clone())
+                let mut selected: Option<(u64, KiroCredentials)> = None;
+                if !active_ids.is_empty() {
+                    let mut cursor = self.active_cursor.lock();
+                    let total_active = active_ids.len();
+                    for _ in 0..total_active {
+                        let idx = *cursor % total_active;
+                        *cursor = (*cursor + 1) % total_active;
+                        let id = active_ids[idx];
+                        if let Some(entry) = entries.iter().find(|e| e.id == id && !e.disabled) {
+                            selected = Some((entry.id, entry.credentials.clone()));
+                            break;
+                        }
+                    }
+                }
+
+                let (id, creds) = if let Some(sel) = selected {
+                    sel
                 } else {
-                    // 当前凭据不可用，选择优先级最高的可用凭据
                     let mut best = entries
                         .iter()
                         .filter(|e| !e.disabled)
@@ -728,14 +781,11 @@ impl MultiTokenManager {
                     }
 
                     if let Some(entry) = best {
-                        // 先提取数据
-                        let new_id = entry.id;
-                        let new_creds = entry.credentials.clone();
-                        drop(entries);
-                        // 更新 current_id
-                        let mut current_id = self.current_id.lock();
-                        *current_id = new_id;
-                        (new_id, new_creds)
+                        if !active_ids.contains(&entry.id) && active_ids.len() < self.active_pool_max
+                        {
+                            active_ids.push(entry.id);
+                        }
+                        (entry.id, entry.credentials.clone())
                     } else {
                         // 注意：必须在 bail! 之前计算 available_count，
                         // 因为 available_count() 会尝试获取 entries 锁，
@@ -743,8 +793,15 @@ impl MultiTokenManager {
                         let available = entries.iter().filter(|e| !e.disabled).count();
                         anyhow::bail!("所有凭据均已禁用（{}/{}）", available, total);
                     }
-                }
+                };
+
+                (id, creds)
             };
+
+            {
+                let mut current_id = self.current_id.lock();
+                *current_id = id;
+            }
 
             // 尝试获取/刷新 Token
             match self.try_ensure_token(id, &credentials).await {
@@ -805,6 +862,40 @@ impl MultiTokenManager {
                 );
                 *current_id = best.id;
             }
+        }
+    }
+
+    /// 同步活跃账号池：移除不可用账号并补足最小活跃数
+    fn sync_active_pool(
+        active_ids: &mut Vec<u64>,
+        entries: &mut [CredentialEntry],
+        min_active: usize,
+        max_active: usize,
+    ) {
+        active_ids.retain(|id| entries.iter().any(|e| e.id == *id && !e.disabled));
+
+        let available_total = entries.iter().filter(|e| !e.disabled).count();
+        if available_total == 0 {
+            active_ids.clear();
+            return;
+        }
+
+        let target_min = min_active.min(max_active);
+        let target = target_min.min(available_total);
+
+        if active_ids.len() < target {
+            let mut candidates: Vec<&CredentialEntry> = entries
+                .iter()
+                .filter(|e| !e.disabled && !active_ids.contains(&e.id))
+                .collect();
+            candidates.sort_by_key(|e| e.credentials.priority);
+            for entry in candidates.into_iter().take(target - active_ids.len()) {
+                active_ids.push(entry.id);
+            }
+        }
+
+        if active_ids.len() > max_active {
+            active_ids.truncate(max_active);
         }
     }
 
@@ -966,7 +1057,6 @@ impl MultiTokenManager {
     /// * `id` - 凭据 ID（来自 CallContext）
     pub fn report_failure(&self, id: u64) -> bool {
         let mut entries = self.entries.lock();
-        let mut current_id = self.current_id.lock();
 
         let entry = match entries.iter_mut().find(|e| e.id == id) {
             Some(e) => e,
@@ -994,7 +1084,10 @@ impl MultiTokenManager {
                 .filter(|e| !e.disabled)
                 .min_by_key(|e| e.credentials.priority)
             {
-                *current_id = next.id;
+                {
+                    let mut current_id = self.current_id.lock();
+                    *current_id = next.id;
+                }
                 tracing::info!(
                     "已切换到凭据 #{}（优先级 {}）",
                     next.id,
@@ -1004,6 +1097,16 @@ impl MultiTokenManager {
                 tracing::error!("所有凭据均已禁用！");
                 return false;
             }
+        }
+
+        {
+            let mut active_ids = self.active_ids.lock();
+            Self::sync_active_pool(
+                &mut active_ids,
+                &mut entries,
+                self.active_pool_min,
+                self.active_pool_max,
+            );
         }
 
         // 检查是否还有可用凭据
@@ -1018,7 +1121,6 @@ impl MultiTokenManager {
     /// - 返回是否还有可用凭据
     pub fn report_quota_exhausted(&self, id: u64) -> bool {
         let mut entries = self.entries.lock();
-        let mut current_id = self.current_id.lock();
 
         let entry = match entries.iter_mut().find(|e| e.id == id) {
             Some(e) => e,
@@ -1045,12 +1147,24 @@ impl MultiTokenManager {
             .filter(|e| !e.disabled)
             .min_by_key(|e| e.credentials.priority)
         {
-            *current_id = next.id;
+            {
+                let mut current_id = self.current_id.lock();
+                *current_id = next.id;
+            }
             tracing::info!(
                 "已切换到凭据 #{}（优先级 {}）",
                 next.id,
                 next.credentials.priority
             );
+            {
+                let mut active_ids = self.active_ids.lock();
+                Self::sync_active_pool(
+                    &mut active_ids,
+                    &mut entries,
+                    self.active_pool_min,
+                    self.active_pool_max,
+                );
+            }
             return true;
         }
 
@@ -1141,6 +1255,14 @@ impl MultiTokenManager {
             } else {
                 entry.disabled_reason = Some(DisabledReason::Manual);
             }
+
+            let mut active_ids = self.active_ids.lock();
+            Self::sync_active_pool(
+                &mut active_ids,
+                &mut entries,
+                self.active_pool_min,
+                self.active_pool_max,
+            );
         }
         // 持久化更改
         self.persist_credentials()?;
@@ -1178,6 +1300,14 @@ impl MultiTokenManager {
             entry.failure_count = 0;
             entry.disabled = false;
             entry.disabled_reason = None;
+
+            let mut active_ids = self.active_ids.lock();
+            Self::sync_active_pool(
+                &mut active_ids,
+                &mut entries,
+                self.active_pool_min,
+                self.active_pool_max,
+            );
         }
         // 持久化更改
         self.persist_credentials()?;
@@ -1290,6 +1420,14 @@ impl MultiTokenManager {
                 disabled: false,
                 disabled_reason: None,
             });
+
+            let mut active_ids = self.active_ids.lock();
+            Self::sync_active_pool(
+                &mut active_ids,
+                &mut entries,
+                self.active_pool_min,
+                self.active_pool_max,
+            );
         }
 
         // 5. 持久化

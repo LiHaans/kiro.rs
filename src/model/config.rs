@@ -71,6 +71,14 @@ pub struct Config {
     /// 凭据同步间隔（秒），0 表示禁用定时同步，默认 60 秒
     #[serde(default = "default_credential_sync_interval")]
     pub credential_sync_interval_secs: u64,
+
+    /// 活跃账号池最小值（默认 1）
+    #[serde(default = "default_active_pool_min")]
+    pub active_pool_min: usize,
+
+    /// 活跃账号池最大值（默认 5）
+    #[serde(default = "default_active_pool_max")]
+    pub active_pool_max: usize,
 }
 
 /// PostgreSQL 配置
@@ -135,6 +143,14 @@ fn default_credential_sync_interval() -> u64 {
     60
 }
 
+fn default_active_pool_min() -> usize {
+    1
+}
+
+fn default_active_pool_max() -> usize {
+    5
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -156,6 +172,8 @@ impl Default for Config {
             credential_storage_type: default_credential_storage_type(),
             postgres: None,
             credential_sync_interval_secs: default_credential_sync_interval(),
+            active_pool_min: default_active_pool_min(),
+            active_pool_max: default_active_pool_max(),
         }
     }
 }
@@ -202,6 +220,8 @@ impl Config {
     /// - KIRO_ADMIN_API_KEY: Admin API 密钥
     /// - KIRO_CREDENTIAL_STORAGE_TYPE: 凭据存储类型 (file/postgres)
     /// - KIRO_CREDENTIAL_SYNC_INTERVAL_SECS: 凭据同步间隔（秒）
+    /// - KIRO_ACTIVE_POOL_MIN: 活跃账号池最小值
+    /// - KIRO_ACTIVE_POOL_MAX: 活跃账号池最大值
     /// - KIRO_POSTGRES_DATABASE_URL 或 DATABASE_URL: PostgreSQL 连接 URL
     /// - KIRO_POSTGRES_TABLE_NAME: PostgreSQL 表名
     /// - KIRO_POSTGRES_MAX_CONNECTIONS: PostgreSQL 最大连接数
@@ -268,6 +288,16 @@ impl Config {
         if let Ok(val) = env::var("KIRO_CREDENTIAL_SYNC_INTERVAL_SECS") {
             if let Ok(secs) = val.parse() {
                 self.credential_sync_interval_secs = secs;
+            }
+        }
+        if let Ok(val) = env::var("KIRO_ACTIVE_POOL_MIN") {
+            if let Ok(min) = val.parse() {
+                self.active_pool_min = min;
+            }
+        }
+        if let Ok(val) = env::var("KIRO_ACTIVE_POOL_MAX") {
+            if let Ok(max) = val.parse() {
+                self.active_pool_max = max;
             }
         }
 
