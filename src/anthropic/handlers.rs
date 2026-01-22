@@ -101,6 +101,15 @@ pub async fn post_messages(
         }
     };
 
+    if let Some(reason) = provider.token_manager().overload_reason() {
+        tracing::warn!("请求过载，拒绝处理: {}", reason);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse::new("rate_limit_error", reason)),
+        )
+            .into_response();
+    }
+
     // 检查是否为 WebSearch 请求
     if websearch::has_web_search_tool(&payload) {
         tracing::info!("检测到 WebSearch 工具，路由到 WebSearch 处理");

@@ -859,6 +859,35 @@ impl MultiTokenManager {
         );
     }
 
+    /// 判断是否处于过载状态
+    ///
+    /// 仅在已达到最大活跃账号数且单账号压力过高时触发
+    pub fn overload_reason(&self) -> Option<String> {
+        let min_active = self.active_pool_min.max(1);
+        let max_active = self.active_pool_max.max(min_active);
+        let target = self.active_target.load(Ordering::Relaxed).clamp(min_active, max_active);
+        let in_flight = self.in_flight.load(Ordering::Relaxed);
+        let per_active = if target == 0 {
+            in_flight
+        } else {
+            (in_flight + target - 1) / target
+        };
+        let overload_threshold = self
+            .config
+            .active_pool_scale_up_threshold
+            .max(1)
+            .saturating_mul(2);
+
+        if target >= max_active && per_active >= overload_threshold {
+            Some(format!(
+                "overload: active_target={}, per_active={}, threshold={}",
+                target, per_active, overload_threshold
+            ))
+        } else {
+            None
+        }
+    }
+
     /// 获取 API 调用上下文
     ///
     /// 返回绑定了 id、credentials 和 token 的调用上下文
