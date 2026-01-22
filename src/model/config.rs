@@ -91,6 +91,10 @@ pub struct Config {
     /// 扩缩容判断窗口（秒）
     #[serde(default = "default_active_pool_scale_window_secs")]
     pub active_pool_scale_window_secs: u64,
+
+    /// 429 冷却时间（秒）
+    #[serde(default = "default_active_pool_429_cooldown_secs")]
+    pub active_pool_429_cooldown_secs: u64,
 }
 
 /// PostgreSQL 配置
@@ -175,6 +179,10 @@ fn default_active_pool_scale_window_secs() -> u64 {
     10
 }
 
+fn default_active_pool_429_cooldown_secs() -> u64 {
+    60
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -201,6 +209,7 @@ impl Default for Config {
             active_pool_scale_up_threshold: default_active_pool_scale_up_threshold(),
             active_pool_scale_down_threshold: default_active_pool_scale_down_threshold(),
             active_pool_scale_window_secs: default_active_pool_scale_window_secs(),
+            active_pool_429_cooldown_secs: default_active_pool_429_cooldown_secs(),
         }
     }
 }
@@ -252,6 +261,7 @@ impl Config {
     /// - KIRO_ACTIVE_POOL_SCALE_UP_THRESHOLD: 扩容阈值（单账号压力）
     /// - KIRO_ACTIVE_POOL_SCALE_DOWN_THRESHOLD: 缩容阈值（单账号压力）
     /// - KIRO_ACTIVE_POOL_SCALE_WINDOW_SECS: 扩缩容判断窗口（秒）
+    /// - KIRO_ACTIVE_POOL_429_COOLDOWN_SECS: 429 冷却时间（秒）
     /// - KIRO_POSTGRES_DATABASE_URL 或 DATABASE_URL: PostgreSQL 连接 URL
     /// - KIRO_POSTGRES_TABLE_NAME: PostgreSQL 表名
     /// - KIRO_POSTGRES_MAX_CONNECTIONS: PostgreSQL 最大连接数
@@ -343,6 +353,11 @@ impl Config {
         if let Ok(val) = env::var("KIRO_ACTIVE_POOL_SCALE_WINDOW_SECS") {
             if let Ok(secs) = val.parse() {
                 self.active_pool_scale_window_secs = secs;
+            }
+        }
+        if let Ok(val) = env::var("KIRO_ACTIVE_POOL_429_COOLDOWN_SECS") {
+            if let Ok(secs) = val.parse() {
+                self.active_pool_429_cooldown_secs = secs;
             }
         }
 

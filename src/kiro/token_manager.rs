@@ -387,6 +387,8 @@ struct CredentialEntry {
     disabled: bool,
     /// 禁用原因（用于区分手动禁用 vs 自动禁用，便于自愈）
     disabled_reason: Option<DisabledReason>,
+    /// 429 冷却截止时间
+    cooldown_until: Option<Instant>,
 }
 
 /// 禁用原因
@@ -554,6 +556,7 @@ impl MultiTokenManager {
                     failure_count: 0,
                     disabled: false,
                     disabled_reason: None,
+                    cooldown_until: None,
                 }
             })
             .collect();
@@ -650,9 +653,12 @@ impl MultiTokenManager {
             .collect();
 
         // 保存现有凭据的运行时状态
-        let existing_states: std::collections::HashMap<u64, (u32, bool, Option<DisabledReason>)> = entries
+        let existing_states: std::collections::HashMap<
+            u64,
+            (u32, bool, Option<DisabledReason>, Option<Instant>),
+        > = entries
             .iter()
-            .map(|e| (e.id, (e.failure_count, e.disabled, e.disabled_reason)))
+            .map(|e| (e.id, (e.failure_count, e.disabled, e.disabled_reason, e.cooldown_until)))
             .collect();
 
         // 移除已删除的凭据
@@ -666,10 +672,10 @@ impl MultiTokenManager {
                     entry.credentials = cred;
                 } else {
                     // 添加新凭据，尝试恢复之前的状态（如果有）
-                    let (failure_count, disabled, disabled_reason) = existing_states
+                    let (failure_count, disabled, disabled_reason, cooldown_until) = existing_states
                         .get(&id)
                         .copied()
-                        .unwrap_or((0, false, None));
+                        .unwrap_or((0, false, None, None));
 
                     entries.push(CredentialEntry {
                         id,
@@ -677,6 +683,7 @@ impl MultiTokenManager {
                         failure_count,
                         disabled,
                         disabled_reason,
+                        cooldown_until,
                     });
                 }
             }
@@ -883,6 +890,7 @@ impl MultiTokenManager {
                 );
 
                 let mut selected: Option<(u64, KiroCredentials)> = None;
+                let mut cooldown_fallback: Option<(u64, KiroCredentials)> = None;
                 if !active_ids.is_empty() {
                     let mut cursor = self.active_cursor.lock();
                     let total_active = active_ids.len();
@@ -891,9 +899,17 @@ impl MultiTokenManager {
                         *cursor = (*cursor + 1) % total_active;
                         let id = active_ids[idx];
                         if let Some(entry) = entries.iter().find(|e| e.id == id && !e.disabled) {
-                            selected = Some((entry.id, entry.credentials.clone()));
-                            break;
+                            if !Self::is_in_cooldown(entry) {
+                                selected = Some((entry.id, entry.credentials.clone()));
+                                break;
+                            }
+                            if cooldown_fallback.is_none() {
+                                cooldown_fallback = Some((entry.id, entry.credentials.clone()));
+                            }
                         }
+                    }
+                    if selected.is_none() {
+                        selected = cooldown_fallback;
                     }
                 }
 
@@ -902,7 +918,7 @@ impl MultiTokenManager {
                 } else {
                     let mut best = entries
                         .iter()
-                        .filter(|e| !e.disabled)
+                        .filter(|e| !e.disabled && !Self::is_in_cooldown(e))
                         .min_by_key(|e| e.credentials.priority);
 
                     // 没有可用凭据：如果是“自动禁用导致全灭”，做一次类似重启的自愈
@@ -923,7 +939,7 @@ impl MultiTokenManager {
                         }
                         best = entries
                             .iter()
-                            .filter(|e| !e.disabled)
+                            .filter(|e| !e.disabled && !Self::is_in_cooldown(e))
                             .min_by_key(|e| e.credentials.priority);
                     }
 
@@ -934,11 +950,25 @@ impl MultiTokenManager {
                         }
                         (entry.id, entry.credentials.clone())
                     } else {
+                        let mut fallback = entries
+                            .iter()
+                            .filter(|e| !e.disabled)
+                            .min_by_key(|e| e.credentials.priority);
+
+                        if let Some(entry) = fallback.take() {
+                            if !active_ids.contains(&entry.id)
+                                && active_ids.len() < self.active_pool_max
+                            {
+                                active_ids.push(entry.id);
+                            }
+                            (entry.id, entry.credentials.clone())
+                        } else {
                         // 注意：必须在 bail! 之前计算 available_count，
                         // 因为 available_count() 会尝试获取 entries 锁，
                         // 而此时我们已经持有该锁，会导致死锁
                         let available = entries.iter().filter(|e| !e.disabled).count();
                         anyhow::bail!("所有凭据均已禁用（{}/{}）", available, total);
+                        }
                     }
                 };
 
@@ -1052,6 +1082,12 @@ impl MultiTokenManager {
                 .map(|e| e.credentials.priority)
                 .unwrap_or(u32::MAX)
         });
+    }
+
+    fn is_in_cooldown(entry: &CredentialEntry) -> bool {
+        entry
+            .cooldown_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// 尝试使用指定凭据获取有效 Token
@@ -1199,7 +1235,25 @@ impl MultiTokenManager {
         let mut entries = self.entries.lock();
         if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
             entry.failure_count = 0;
+            entry.cooldown_until = None;
             tracing::debug!("凭据 #{} API 调用成功", id);
+        }
+    }
+
+    /// 报告指定凭据触发 429 限流
+    ///
+    /// 设置短暂冷却时间，避免连续命中限流
+    pub fn report_rate_limited(&self, id: u64) {
+        let cooldown_secs = self.config.active_pool_429_cooldown_secs;
+        let cooldown = std::time::Duration::from_secs(cooldown_secs);
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.cooldown_until = Some(Instant::now() + cooldown);
+            tracing::warn!(
+                "凭据 #{} 触发 429 限流，冷却 {} 秒",
+                id,
+                cooldown_secs
+            );
         }
     }
 
@@ -1574,6 +1628,7 @@ impl MultiTokenManager {
                 failure_count: 0,
                 disabled: false,
                 disabled_reason: None,
+                cooldown_until: None,
             });
 
             let mut active_ids = self.active_ids.lock();
