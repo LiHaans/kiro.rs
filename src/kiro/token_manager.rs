@@ -753,11 +753,17 @@ impl MultiTokenManager {
     }
 
     fn record_request_start(&self) {
+        if !self.config.active_pool_enabled {
+            return;
+        }
         let total = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         self.maybe_scale_active_pool(total);
     }
 
     fn record_request_end(&self) {
+        if !self.config.active_pool_enabled {
+            return;
+        }
         let mut current = self.in_flight.load(Ordering::Relaxed);
         loop {
             if current == 0 {
@@ -780,6 +786,9 @@ impl MultiTokenManager {
     }
 
     fn maybe_scale_active_pool(&self, in_flight: usize) {
+        if !self.config.active_pool_enabled {
+            return;
+        }
         let min_active = self.active_pool_min.max(1);
         let max_active = self.active_pool_max.max(min_active);
         let mut target = self.active_target.load(Ordering::Relaxed).clamp(min_active, max_active);
@@ -863,6 +872,9 @@ impl MultiTokenManager {
     ///
     /// 仅在已达到最大活跃账号数且单账号压力过高时触发
     pub fn overload_reason(&self) -> Option<String> {
+        if !self.config.active_pool_enabled {
+            return None;
+        }
         let min_active = self.active_pool_min.max(1);
         let max_active = self.active_pool_max.max(min_active);
         let target = self.active_target.load(Ordering::Relaxed).clamp(min_active, max_active);
@@ -888,6 +900,52 @@ impl MultiTokenManager {
         }
     }
 
+    fn select_single_candidate(&self, total: usize) -> anyhow::Result<(u64, KiroCredentials)> {
+        let mut entries = self.entries.lock();
+        let mut current_id = self.current_id.lock();
+
+        if let Some(entry) = entries
+            .iter()
+            .find(|e| e.id == *current_id && !e.disabled)
+        {
+            return Ok((entry.id, entry.credentials.clone()));
+        }
+
+        let mut best = entries
+            .iter()
+            .filter(|e| !e.disabled)
+            .min_by_key(|e| e.credentials.priority);
+
+        if best.is_none()
+            && entries.iter().any(|e| {
+                e.disabled && e.disabled_reason == Some(DisabledReason::TooManyFailures)
+            })
+        {
+            tracing::warn!(
+                "所有凭据均已被自动禁用，执行自愈：重置失败计数并重新启用（等价于重启）"
+            );
+            for e in entries.iter_mut() {
+                if e.disabled_reason == Some(DisabledReason::TooManyFailures) {
+                    e.disabled = false;
+                    e.disabled_reason = None;
+                    e.failure_count = 0;
+                }
+            }
+            best = entries
+                .iter()
+                .filter(|e| !e.disabled)
+                .min_by_key(|e| e.credentials.priority);
+        }
+
+        if let Some(entry) = best {
+            *current_id = entry.id;
+            Ok((entry.id, entry.credentials.clone()))
+        } else {
+            let available = entries.iter().filter(|e| !e.disabled).count();
+            anyhow::bail!("所有凭据均已禁用（{}/{}）", available, total);
+        }
+    }
+
     /// 获取 API 调用上下文
     ///
     /// 返回绑定了 id、credentials 和 token 的调用上下文
@@ -908,7 +966,9 @@ impl MultiTokenManager {
                 );
             }
 
-            let (id, credentials) = {
+            let (id, credentials) = if !self.config.active_pool_enabled {
+                self.select_single_candidate(total)?
+            } else {
                 let mut entries = self.entries.lock();
                 let mut active_ids = self.active_ids.lock();
                 Self::sync_active_pool(

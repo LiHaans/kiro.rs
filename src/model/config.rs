@@ -80,6 +80,10 @@ pub struct Config {
     #[serde(default = "default_active_pool_max")]
     pub active_pool_max: usize,
 
+    /// 是否启用活跃账号池策略
+    #[serde(default = "default_active_pool_enabled")]
+    pub active_pool_enabled: bool,
+
     /// 活跃账号池扩容阈值（单账号并发压力阈值）
     #[serde(default = "default_active_pool_scale_up_threshold")]
     pub active_pool_scale_up_threshold: usize,
@@ -167,6 +171,10 @@ fn default_active_pool_max() -> usize {
     5
 }
 
+fn default_active_pool_enabled() -> bool {
+    true
+}
+
 fn default_active_pool_scale_up_threshold() -> usize {
     15
 }
@@ -206,6 +214,7 @@ impl Default for Config {
             credential_sync_interval_secs: default_credential_sync_interval(),
             active_pool_min: default_active_pool_min(),
             active_pool_max: default_active_pool_max(),
+            active_pool_enabled: default_active_pool_enabled(),
             active_pool_scale_up_threshold: default_active_pool_scale_up_threshold(),
             active_pool_scale_down_threshold: default_active_pool_scale_down_threshold(),
             active_pool_scale_window_secs: default_active_pool_scale_window_secs(),
@@ -258,6 +267,7 @@ impl Config {
     /// - KIRO_CREDENTIAL_SYNC_INTERVAL_SECS: 凭据同步间隔（秒）
     /// - KIRO_ACTIVE_POOL_MIN: 活跃账号池最小值
     /// - KIRO_ACTIVE_POOL_MAX: 活跃账号池最大值
+    /// - KIRO_ACTIVE_POOL_ENABLED: 是否启用活跃账号池策略 (true/false)
     /// - KIRO_ACTIVE_POOL_SCALE_UP_THRESHOLD: 扩容阈值（单账号压力）
     /// - KIRO_ACTIVE_POOL_SCALE_DOWN_THRESHOLD: 缩容阈值（单账号压力）
     /// - KIRO_ACTIVE_POOL_SCALE_WINDOW_SECS: 扩缩容判断窗口（秒）
@@ -338,6 +348,11 @@ impl Config {
         if let Ok(val) = env::var("KIRO_ACTIVE_POOL_MAX") {
             if let Ok(max) = val.parse() {
                 self.active_pool_max = max;
+            }
+        }
+        if let Ok(val) = env::var("KIRO_ACTIVE_POOL_ENABLED") {
+            if let Ok(enabled) = val.parse() {
+                self.active_pool_enabled = enabled;
             }
         }
         if let Ok(val) = env::var("KIRO_ACTIVE_POOL_SCALE_UP_THRESHOLD") {
