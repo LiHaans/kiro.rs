@@ -191,6 +191,14 @@ curl http://127.0.0.1:8990/v1/messages \
 | `credentialStorageType` | string | `file` | 凭据存储类型：`file` 或 `postgres` |
 | `postgres` | object | - | PostgreSQL 配置（当 `credentialStorageType` 为 `postgres` 时必填） |
 | `credentialSyncIntervalSecs` | number | `60` | 凭据同步间隔（秒），0 表示禁用定时同步 |
+| `activePoolMin` | number | `1` | 活跃账号池最小值 |
+| `activePoolMax` | number | `5` | 活跃账号池最大值 |
+| `activePoolEnabled` | boolean | `true` | 是否启用活跃账号池策略 |
+| `activePoolScaleUpThreshold` | number | `15` | 单账号压力阈值，超过后触发扩容 |
+| `activePoolScaleDownThreshold` | number | `5` | 单账号压力阈值，低于后触发缩容 |
+| `activePoolScaleWindowSecs` | number | `10` | 扩缩容判断窗口（秒） |
+| `activePool429CooldownSecs` | number | `60` | 触发 429 后的冷却时间（秒） |
+| `activePoolTarget429Rate` | number | `0.1` | 目标 429 比例（用于运维观测） |
 
 ### credentials.json
 
