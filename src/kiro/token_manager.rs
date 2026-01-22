@@ -1865,6 +1865,7 @@ impl MultiTokenManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_token_manager_new() {
@@ -1959,6 +1960,71 @@ mod tests {
         let manager = result.unwrap();
         assert_eq!(manager.total_count(), 0);
         assert_eq!(manager.available_count(), 0);
+    }
+
+    fn make_credential(id: u64, priority: u32) -> KiroCredentials {
+        let mut cred = KiroCredentials::default();
+        cred.id = Some(id);
+        cred.priority = priority;
+        cred.access_token = Some(format!("token-{}", id));
+        let future = Utc::now() + Duration::hours(1);
+        cred.expires_at = Some(future.to_rfc3339());
+        cred
+    }
+
+    #[tokio::test]
+    async fn test_acquire_context_skips_cooldown() {
+        let mut config = Config::default();
+        config.active_pool_enabled = true;
+        config.active_pool_min = 2;
+        config.active_pool_max = 2;
+
+        let cred1 = make_credential(1, 0);
+        let cred2 = make_credential(2, 1);
+        let manager =
+            MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+
+        manager.report_rate_limited(1);
+        let ctx = manager.acquire_context().await.unwrap();
+        assert_eq!(ctx.id, 2);
+    }
+
+    #[tokio::test]
+    async fn test_active_pool_scales_up_on_pressure() {
+        let mut config = Config::default();
+        config.active_pool_enabled = true;
+        config.active_pool_min = 1;
+        config.active_pool_max = 3;
+        config.active_pool_scale_up_threshold = 1;
+        config.active_pool_scale_down_threshold = 0;
+        config.active_pool_scale_window_secs = 0;
+
+        let cred1 = make_credential(1, 0);
+        let cred2 = make_credential(2, 1);
+        let cred3 = make_credential(3, 2);
+        let manager =
+            Arc::new(MultiTokenManager::new(config, vec![cred1, cred2, cred3], None, None, false).unwrap());
+
+        let _guard = manager.request_guard();
+        assert_eq!(manager.active_target.load(Ordering::Relaxed), 2);
+        assert_eq!(manager.active_ids.lock().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_active_pool_disabled_uses_single_selection() {
+        let mut config = Config::default();
+        config.active_pool_enabled = false;
+        config.active_pool_min = 1;
+        config.active_pool_max = 3;
+
+        let cred1 = make_credential(1, 0);
+        let cred2 = make_credential(2, 1);
+        let manager =
+            MultiTokenManager::new(config, vec![cred1, cred2], None, None, false).unwrap();
+
+        let ctx1 = manager.acquire_context().await.unwrap();
+        let ctx2 = manager.acquire_context().await.unwrap();
+        assert_eq!(ctx1.id, ctx2.id);
     }
 
     #[test]
