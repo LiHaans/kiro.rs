@@ -10,6 +10,9 @@ use serde::Serialize;
 use tokio::sync::Mutex as TokioMutex;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use crate::http_client::{ProxyConfig, build_client};
 use crate::kiro::machine_id;
@@ -397,6 +400,12 @@ enum DisabledReason {
     QuotaExceeded,
 }
 
+/// 扩缩容状态
+struct ScaleState {
+    high_since: Option<Instant>,
+    low_since: Option<Instant>,
+}
+
 // ============================================================================
 // Admin API 公开结构
 // ============================================================================
@@ -462,6 +471,12 @@ pub struct MultiTokenManager {
     active_ids: Mutex<Vec<u64>>,
     /// 活跃账号池轮询游标
     active_cursor: Mutex<usize>,
+    /// 活跃账号池目标值
+    active_target: AtomicUsize,
+    /// 活跃请求数量
+    in_flight: AtomicUsize,
+    /// 扩缩容判断状态
+    scale_state: Mutex<ScaleState>,
 }
 
 /// 每个凭据最大 API 调用失败次数
@@ -479,6 +494,17 @@ pub struct CallContext {
     pub credentials: KiroCredentials,
     /// 访问 Token
     pub token: String,
+}
+
+/// 请求生命周期守卫（用于统计压力与扩缩容）
+pub struct RequestGuard {
+    manager: Arc<MultiTokenManager>,
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.manager.record_request_end();
+    }
 }
 
 impl MultiTokenManager {
@@ -575,6 +601,12 @@ impl MultiTokenManager {
             active_pool_max,
             active_ids: Mutex::new(active_ids),
             active_cursor: Mutex::new(0),
+            active_target: AtomicUsize::new(active_pool_min),
+            in_flight: AtomicUsize::new(0),
+            scale_state: Mutex::new(ScaleState {
+                high_since: None,
+                low_since: None,
+            }),
         };
 
         // 如果有新分配的 ID 或新生成的 machineId，立即持久化到配置文件
@@ -671,7 +703,7 @@ impl MultiTokenManager {
             Self::sync_active_pool(
                 &mut active_ids,
                 &mut entries,
-                self.active_pool_min,
+                self.active_target.load(Ordering::Relaxed),
                 self.active_pool_max,
             );
         }
@@ -705,6 +737,121 @@ impl MultiTokenManager {
         self.entries.lock().iter().filter(|e| !e.disabled).count()
     }
 
+    /// 创建请求守卫，用于统计压力并触发扩缩容判断
+    pub fn request_guard(self: &Arc<Self>) -> RequestGuard {
+        self.record_request_start();
+        RequestGuard {
+            manager: Arc::clone(self),
+        }
+    }
+
+    fn record_request_start(&self) {
+        let total = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.maybe_scale_active_pool(total);
+    }
+
+    fn record_request_end(&self) {
+        let mut current = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                self.maybe_scale_active_pool(0);
+                return;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.maybe_scale_active_pool(current - 1);
+                    return;
+                }
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    fn maybe_scale_active_pool(&self, in_flight: usize) {
+        let min_active = self.active_pool_min.max(1);
+        let max_active = self.active_pool_max.max(min_active);
+        let mut target = self.active_target.load(Ordering::Relaxed).clamp(min_active, max_active);
+        if target == 0 {
+            target = min_active;
+        }
+
+        let per_active = if target == 0 {
+            in_flight
+        } else {
+            (in_flight + target - 1) / target
+        };
+
+        let up_threshold = self.config.active_pool_scale_up_threshold.max(1);
+        let down_threshold = self.config.active_pool_scale_down_threshold;
+        let window = std::time::Duration::from_secs(self.config.active_pool_scale_window_secs);
+
+        let now = Instant::now();
+        let mut state = self.scale_state.lock();
+        let mut changed = false;
+
+        if per_active >= up_threshold && target < max_active {
+            state.low_since = None;
+            if state.high_since.is_none() {
+                state.high_since = Some(now);
+            }
+            if state
+                .high_since
+                .is_some_and(|start| now.duration_since(start) >= window)
+            {
+                target += 1;
+                state.high_since = None;
+                changed = true;
+            }
+        } else {
+            state.high_since = None;
+        }
+
+        if per_active <= down_threshold && target > min_active {
+            state.high_since = None;
+            if state.low_since.is_none() {
+                state.low_since = Some(now);
+            }
+            if state
+                .low_since
+                .is_some_and(|start| now.duration_since(start) >= window)
+            {
+                target = target.saturating_sub(1).max(min_active);
+                state.low_since = None;
+                changed = true;
+            }
+        } else {
+            state.low_since = None;
+        }
+
+        if changed {
+            let prev = self.active_target.swap(target, Ordering::Relaxed);
+            tracing::info!(
+                in_flight,
+                per_active,
+                previous = prev,
+                target,
+                "活跃账号池目标值调整"
+            );
+            self.apply_active_target();
+        }
+    }
+
+    fn apply_active_target(&self) {
+        let mut entries = self.entries.lock();
+        let mut active_ids = self.active_ids.lock();
+        Self::sync_active_pool(
+            &mut active_ids,
+            &mut entries,
+            self.active_target.load(Ordering::Relaxed),
+            self.active_pool_max,
+        );
+    }
+
     /// 获取 API 调用上下文
     ///
     /// 返回绑定了 id、credentials 和 token 的调用上下文
@@ -731,7 +878,7 @@ impl MultiTokenManager {
                 Self::sync_active_pool(
                     &mut active_ids,
                     &mut entries,
-                    self.active_pool_min,
+                    self.active_target.load(Ordering::Relaxed),
                     self.active_pool_max,
                 );
 
@@ -869,7 +1016,7 @@ impl MultiTokenManager {
     fn sync_active_pool(
         active_ids: &mut Vec<u64>,
         entries: &mut [CredentialEntry],
-        min_active: usize,
+        target_active: usize,
         max_active: usize,
     ) {
         active_ids.retain(|id| entries.iter().any(|e| e.id == *id && !e.disabled));
@@ -880,7 +1027,7 @@ impl MultiTokenManager {
             return;
         }
 
-        let target_min = min_active.min(max_active);
+        let target_min = target_active.min(max_active);
         let target = target_min.min(available_total);
 
         if active_ids.len() < target {
@@ -1104,7 +1251,7 @@ impl MultiTokenManager {
             Self::sync_active_pool(
                 &mut active_ids,
                 &mut entries,
-                self.active_pool_min,
+                self.active_target.load(Ordering::Relaxed),
                 self.active_pool_max,
             );
         }
@@ -1156,15 +1303,15 @@ impl MultiTokenManager {
                 next.id,
                 next.credentials.priority
             );
-            {
-                let mut active_ids = self.active_ids.lock();
-                Self::sync_active_pool(
-                    &mut active_ids,
-                    &mut entries,
-                    self.active_pool_min,
-                    self.active_pool_max,
-                );
-            }
+        {
+            let mut active_ids = self.active_ids.lock();
+            Self::sync_active_pool(
+                &mut active_ids,
+                &mut entries,
+                self.active_target.load(Ordering::Relaxed),
+                self.active_pool_max,
+            );
+        }
             return true;
         }
 
@@ -1260,7 +1407,7 @@ impl MultiTokenManager {
             Self::sync_active_pool(
                 &mut active_ids,
                 &mut entries,
-                self.active_pool_min,
+                self.active_target.load(Ordering::Relaxed),
                 self.active_pool_max,
             );
         }
@@ -1305,7 +1452,7 @@ impl MultiTokenManager {
             Self::sync_active_pool(
                 &mut active_ids,
                 &mut entries,
-                self.active_pool_min,
+                self.active_target.load(Ordering::Relaxed),
                 self.active_pool_max,
             );
         }
@@ -1425,7 +1572,7 @@ impl MultiTokenManager {
             Self::sync_active_pool(
                 &mut active_ids,
                 &mut entries,
-                self.active_pool_min,
+                self.active_target.load(Ordering::Relaxed),
                 self.active_pool_max,
             );
         }

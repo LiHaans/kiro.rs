@@ -55,6 +55,11 @@ impl KiroProvider {
         &self.token_manager
     }
 
+    /// 获取 token_manager 的句柄
+    pub fn token_manager_handle(&self) -> Arc<MultiTokenManager> {
+        Arc::clone(&self.token_manager)
+    }
+
     /// 获取 API 基础 URL
     pub fn base_url(&self) -> String {
         format!(

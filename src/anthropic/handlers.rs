@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use crate::kiro::model::events::Event;
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
+use crate::kiro::token_manager::RequestGuard;
 use crate::token;
 use axum::{
     Json as JsonExtractor,
@@ -176,16 +177,19 @@ pub async fn post_messages(
 
     if payload.stream {
         // 流式响应
+        let request_guard = provider.token_manager_handle().request_guard();
         handle_stream_request(
             provider,
             &request_body,
             &payload.model,
             input_tokens,
             thinking_enabled,
+            request_guard,
         )
         .await
     } else {
         // 非流式响应
+        let _request_guard = provider.token_manager_handle().request_guard();
         handle_non_stream_request(provider, &request_body, &payload.model, input_tokens).await
     }
 }
@@ -197,6 +201,7 @@ async fn handle_stream_request(
     model: &str,
     input_tokens: i32,
     thinking_enabled: bool,
+    request_guard: RequestGuard,
 ) -> Response {
     // 调用 Kiro API（支持多凭据故障转移）
     let response = match provider.call_api_stream(request_body).await {
@@ -221,7 +226,7 @@ async fn handle_stream_request(
     let initial_events = ctx.generate_initial_events();
 
     // 创建 SSE 流
-    let stream = create_sse_stream(response, ctx, initial_events);
+    let stream = create_sse_stream(response, ctx, initial_events, request_guard);
 
     // 返回 SSE 响应
     Response::builder()
@@ -246,6 +251,7 @@ fn create_sse_stream(
     response: reqwest::Response,
     ctx: StreamContext,
     initial_events: Vec<SseEvent>,
+    request_guard: RequestGuard,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
     // 先发送初始事件
     let initial_stream = stream::iter(
@@ -258,8 +264,15 @@ fn create_sse_stream(
     let body_stream = response.bytes_stream();
 
     let processing_stream = stream::unfold(
-        (body_stream, ctx, EventStreamDecoder::new(), false, interval(Duration::from_secs(PING_INTERVAL_SECS))),
-        |(mut body_stream, mut ctx, mut decoder, finished, mut ping_interval)| async move {
+        (
+            body_stream,
+            ctx,
+            EventStreamDecoder::new(),
+            false,
+            interval(Duration::from_secs(PING_INTERVAL_SECS)),
+            request_guard,
+        ),
+        |(mut body_stream, mut ctx, mut decoder, finished, mut ping_interval, request_guard)| async move {
             if finished {
                 return None;
             }
@@ -296,7 +309,10 @@ fn create_sse_stream(
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
 
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval)))
+                            Some((
+                                stream::iter(bytes),
+                                (body_stream, ctx, decoder, false, ping_interval, request_guard),
+                            ))
                         }
                         Some(Err(e)) => {
                             tracing::error!("读取响应流失败: {}", e);
@@ -306,7 +322,10 @@ fn create_sse_stream(
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval)))
+                            Some((
+                                stream::iter(bytes),
+                                (body_stream, ctx, decoder, true, ping_interval, request_guard),
+                            ))
                         }
                         None => {
                             // 流结束，发送最终事件
@@ -315,7 +334,10 @@ fn create_sse_stream(
                                 .into_iter()
                                 .map(|e| Ok(Bytes::from(e.to_sse_string())))
                                 .collect();
-                            Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval)))
+                            Some((
+                                stream::iter(bytes),
+                                (body_stream, ctx, decoder, true, ping_interval, request_guard),
+                            ))
                         }
                     }
                 }
@@ -323,7 +345,10 @@ fn create_sse_stream(
                 _ = ping_interval.tick() => {
                     tracing::trace!("发送 ping 保活事件");
                     let bytes: Vec<Result<Bytes, Infallible>> = vec![Ok(create_ping_sse())];
-                    Some((stream::iter(bytes), (body_stream, ctx, decoder, false, ping_interval)))
+                    Some((
+                        stream::iter(bytes),
+                        (body_stream, ctx, decoder, false, ping_interval, request_guard),
+                    ))
                 }
             }
         },
