@@ -38,3 +38,6 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono"], op
 [features]
 default = []
 postgres = ["sqlx"]
+
+[dev-dependencies]
+tempfile = "3"
