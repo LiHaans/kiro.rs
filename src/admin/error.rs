@@ -42,7 +42,9 @@ impl AdminServiceError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             AdminServiceError::NotFound { .. } => StatusCode::NOT_FOUND,
-            AdminServiceError::UpstreamError(_) => StatusCode::BAD_GATEWAY,
+            AdminServiceError::UpstreamError(msg) => {
+                extract_status_code(msg).unwrap_or(StatusCode::BAD_GATEWAY)
+            }
             AdminServiceError::InternalError(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AdminServiceError::InvalidCredential(_) => StatusCode::BAD_REQUEST,
         }
@@ -61,4 +63,18 @@ impl AdminServiceError {
             }
         }
     }
+}
+
+fn extract_status_code(message: &str) -> Option<StatusCode> {
+    for token in message.split_whitespace() {
+        let digits = token.trim_matches(|c: char| !c.is_ascii_digit());
+        if digits.len() == 3 {
+            if let Ok(code) = digits.parse::<u16>() {
+                if let Ok(status) = StatusCode::from_u16(code) {
+                    return Some(status);
+                }
+            }
+        }
+    }
+    None
 }

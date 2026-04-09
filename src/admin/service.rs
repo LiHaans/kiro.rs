@@ -7,8 +7,8 @@ use crate::kiro::token_manager::MultiTokenManager;
 
 use super::error::AdminServiceError;
 use super::types::{
-    AddCredentialRequest, AddCredentialResponse, BalanceResponse, CredentialStatusItem,
-    CredentialsStatusResponse,
+    ActivePoolStats, AddCredentialRequest, AddCredentialResponse, AdminStats, BalanceResponse,
+    CredentialStatusItem, CredentialsStatusResponse, RequestStats, ThresholdStats,
 };
 
 /// Admin 服务
@@ -39,17 +39,56 @@ impl AdminService {
                 expires_at: entry.expires_at,
                 auth_method: entry.auth_method,
                 has_profile_arn: entry.has_profile_arn,
+                is_active: entry.is_active,
+                request_count: entry.request_count,
+                rate_limited_count: entry.rate_limited_count,
+                cooldown_count: entry.cooldown_count,
+                cooldown_remaining_secs: entry.cooldown_remaining_secs,
             })
             .collect();
 
         // 按优先级排序（数字越小优先级越高）
         credentials.sort_by_key(|c| c.priority);
 
+        let total_requests: u64 = credentials.iter().map(|c| c.request_count).sum();
+        let rate_limited: u64 = credentials.iter().map(|c| c.rate_limited_count).sum();
+        let cooldown: u64 = credentials.iter().map(|c| c.cooldown_count).sum();
+        let rate_limited_ratio = if total_requests > 0 {
+            rate_limited as f64 / total_requests as f64
+        } else {
+            0.0
+        };
+
         CredentialsStatusResponse {
             total: snapshot.total,
             available: snapshot.available,
             current_id: snapshot.current_id,
             credentials,
+            stats: AdminStats {
+                active_pool: ActivePoolStats {
+                    enabled: snapshot.active_pool_enabled,
+                    min: snapshot.active_pool_min,
+                    max: snapshot.active_pool_max,
+                    target: snapshot.active_pool_target,
+                    size: snapshot.active_pool_size,
+                    active_ids: snapshot.active_ids,
+                    in_flight: snapshot.in_flight,
+                    per_active: snapshot.per_active,
+                },
+                requests: RequestStats {
+                    total: total_requests,
+                    rate_limited,
+                    cooldown,
+                    rate_limited_ratio,
+                },
+                thresholds: ThresholdStats {
+                    scale_up: snapshot.scale_up_threshold,
+                    scale_down: snapshot.scale_down_threshold,
+                    window_secs: snapshot.scale_window_secs,
+                    cooldown_secs: snapshot.cooldown_secs,
+                    target_429_rate: snapshot.target_429_rate,
+                },
+            },
         }
     }
 
@@ -130,6 +169,9 @@ impl AdminService {
             priority: req.priority,
             region: req.region,
             machine_id: req.machine_id,
+            disabled: None,
+            disabled_reason: None,
+            failure_count: None,
         };
 
         // 调用 token_manager 添加凭据

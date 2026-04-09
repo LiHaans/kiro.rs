@@ -180,15 +180,15 @@ fn default_active_pool_enabled() -> bool {
 }
 
 fn default_active_pool_scale_up_threshold() -> usize {
-    15
-}
-
-fn default_active_pool_scale_down_threshold() -> usize {
     5
 }
 
+fn default_active_pool_scale_down_threshold() -> usize {
+    2
+}
+
 fn default_active_pool_scale_window_secs() -> u64 {
-    10
+    5
 }
 
 fn default_active_pool_429_cooldown_secs() -> u64 {

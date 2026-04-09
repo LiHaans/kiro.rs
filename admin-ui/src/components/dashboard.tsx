@@ -28,6 +28,10 @@ export function Dashboard({ onLogout }: DashboardProps) {
 
   const queryClient = useQueryClient()
   const { data, isLoading, error, refetch } = useCredentials()
+  const stats = data?.stats
+  const activePool = stats?.activePool
+  const requestStats = stats?.requests
+  const thresholds = stats?.thresholds
 
   const toggleDarkMode = () => {
     setDarkMode(!darkMode)
@@ -104,7 +108,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
       {/* 主内容 */}
       <main className="container px-4 md:px-8 py-6">
         {/* 统计卡片 */}
-        <div className="grid gap-4 md:grid-cols-3 mb-6">
+        <div className="grid gap-4 md:grid-cols-3 xl:grid-cols-6 mb-6">
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm font-medium text-muted-foreground">
@@ -135,6 +139,60 @@ export function Dashboard({ onLogout }: DashboardProps) {
               <div className="text-2xl font-bold flex items-center gap-2">
                 #{data?.currentId || '-'}
                 <Badge variant="success">活跃</Badge>
+              </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-medium text-muted-foreground">
+                活跃账号池
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-1">
+              <div className="text-2xl font-bold">
+                {activePool?.size ?? 0}/{activePool?.target ?? 0}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                in-flight {activePool?.inFlight ?? 0} · 每账号 {activePool?.perActive ?? 0}
+              </div>
+              <div className="text-xs text-muted-foreground truncate">
+                {activePool?.activeIds?.length
+                  ? `活跃ID: ${activePool.activeIds.join(', ')}`
+                  : '活跃ID: -'}
+              </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-medium text-muted-foreground">
+                请求统计
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-1">
+              <div className="text-2xl font-bold">{requestStats?.total ?? 0}</div>
+              <div className="text-xs text-muted-foreground">
+                429 {requestStats?.rateLimited ?? 0} · 冷却 {requestStats?.cooldown ?? 0}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                429 比例 {((requestStats?.rateLimitedRatio ?? 0) * 100).toFixed(1)}%
+              </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-medium text-muted-foreground">
+                阈值配置
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-1">
+              <div className="text-xs text-muted-foreground">
+                扩容 {thresholds?.scaleUp ?? 0} · 缩容 {thresholds?.scaleDown ?? 0}
+              </div>
+              <div className="text-xs text-muted-foreground">
+                窗口 {thresholds?.windowSecs ?? 0}s · 冷却 {thresholds?.cooldownSecs ?? 0}s
+              </div>
+              <div className="text-xs text-muted-foreground">
+                目标429 {(thresholds?.target429Rate ?? 0) * 100}%
               </div>
             </CardContent>
           </Card>

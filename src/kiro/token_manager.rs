@@ -408,6 +408,24 @@ enum DisabledReason {
     QuotaExceeded,
 }
 
+fn disabled_reason_to_str(reason: Option<DisabledReason>) -> Option<&'static str> {
+    match reason {
+        Some(DisabledReason::Manual) => Some("manual"),
+        Some(DisabledReason::TooManyFailures) => Some("too_many_failures"),
+        Some(DisabledReason::QuotaExceeded) => Some("quota_exceeded"),
+        None => None,
+    }
+}
+
+fn disabled_reason_from_str(value: Option<&str>) -> Option<DisabledReason> {
+    match value {
+        Some("manual") => Some(DisabledReason::Manual),
+        Some("too_many_failures") => Some(DisabledReason::TooManyFailures),
+        Some("quota_exceeded") => Some(DisabledReason::QuotaExceeded),
+        _ => None,
+    }
+}
+
 /// 扩缩容状态
 struct ScaleState {
     high_since: Option<Instant>,
@@ -436,6 +454,16 @@ pub struct CredentialEntrySnapshot {
     pub has_profile_arn: bool,
     /// Token 过期时间
     pub expires_at: Option<String>,
+    /// 是否在活跃账号池中
+    pub is_active: bool,
+    /// 请求次数
+    pub request_count: u64,
+    /// 429 次数
+    pub rate_limited_count: u64,
+    /// 冷却次数
+    pub cooldown_count: u64,
+    /// 冷却剩余时间（秒）
+    pub cooldown_remaining_secs: Option<u64>,
 }
 
 /// 凭据管理器状态快照
@@ -450,6 +478,32 @@ pub struct ManagerSnapshot {
     pub total: usize,
     /// 可用凭据数量
     pub available: usize,
+    /// 活跃账号池是否启用
+    pub active_pool_enabled: bool,
+    /// 活跃账号池最小值
+    pub active_pool_min: usize,
+    /// 活跃账号池最大值
+    pub active_pool_max: usize,
+    /// 活跃账号池目标值
+    pub active_pool_target: usize,
+    /// 活跃账号池当前大小
+    pub active_pool_size: usize,
+    /// 活跃账号池 ID 列表
+    pub active_ids: Vec<u64>,
+    /// 当前活跃请求数
+    pub in_flight: usize,
+    /// 每活跃账号压力（按目标值计算）
+    pub per_active: usize,
+    /// 扩容阈值（每活跃账号压力）
+    pub scale_up_threshold: usize,
+    /// 缩容阈值（每活跃账号压力）
+    pub scale_down_threshold: usize,
+    /// 扩缩容判断窗口（秒）
+    pub scale_window_secs: u64,
+    /// 429 冷却时间（秒）
+    pub cooldown_secs: u64,
+    /// 目标 429 比例
+    pub target_429_rate: f64,
 }
 
 /// 多凭据 Token 管理器
@@ -558,12 +612,19 @@ impl MultiTokenManager {
                         has_new_machine_ids = true;
                     }
                 }
+                let disabled = cred.disabled.unwrap_or(false);
+                let failure_count = cred.failure_count.unwrap_or(0);
+                let disabled_reason = if disabled {
+                    disabled_reason_from_str(cred.disabled_reason.as_deref())
+                } else {
+                    None
+                };
                 CredentialEntry {
                     id,
                     credentials: cred,
-                    failure_count: 0,
-                    disabled: false,
-                    disabled_reason: None,
+                    failure_count,
+                    disabled,
+                    disabled_reason,
                     cooldown_until: None,
                     request_count: 0,
                     rate_limited_count: 0,
@@ -693,21 +754,53 @@ impl MultiTokenManager {
             if let Some(id) = cred.id {
                 if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                     // 更新现有凭据（保留运行时状态）
+                    let has_state = cred.disabled.is_some()
+                        || cred.failure_count.is_some()
+                        || cred.disabled_reason.is_some();
                     entry.credentials = cred;
+                    if has_state {
+                        entry.disabled = entry.credentials.disabled.unwrap_or(false);
+                        entry.failure_count = entry.credentials.failure_count.unwrap_or(0);
+                        entry.disabled_reason = if entry.disabled {
+                            disabled_reason_from_str(entry.credentials.disabled_reason.as_deref())
+                        } else {
+                            None
+                        };
+                    }
                 } else {
-                    // 添加新凭据，尝试恢复之前的状态（如果有）
-                    let (
-                        failure_count,
-                        disabled,
-                        disabled_reason,
-                        cooldown_until,
-                        request_count,
-                        rate_limited_count,
-                        cooldown_count,
-                    ) = existing_states
-                        .get(&id)
-                        .copied()
-                        .unwrap_or((0, false, None, None, 0, 0, 0));
+                    // 添加新凭据，优先使用持久化状态，否则恢复之前的运行时状态（如果有）
+                    let (failure_count, disabled, disabled_reason) = if cred.disabled.is_some()
+                        || cred.failure_count.is_some()
+                        || cred.disabled_reason.is_some()
+                    {
+                        let disabled = cred.disabled.unwrap_or(false);
+                        let failure_count = cred.failure_count.unwrap_or(0);
+                        let disabled_reason = if disabled {
+                            disabled_reason_from_str(cred.disabled_reason.as_deref())
+                        } else {
+                            None
+                        };
+                        (failure_count, disabled, disabled_reason)
+                    } else {
+                        let (failure_count, disabled, disabled_reason, _, _, _, _) = existing_states
+                            .get(&id)
+                            .copied()
+                            .unwrap_or((0, false, None, None, 0, 0, 0));
+                        (failure_count, disabled, disabled_reason)
+                    };
+                    let (cooldown_until, request_count, rate_limited_count, cooldown_count) =
+                        existing_states
+                            .get(&id)
+                            .copied()
+                            .map(|(_, _, _, cooldown_until, request_count, rate_limited_count, cooldown_count)| {
+                                (
+                                    cooldown_until,
+                                    request_count,
+                                    rate_limited_count,
+                                    cooldown_count,
+                                )
+                            })
+                            .unwrap_or((None, 0, 0, 0));
 
                     entries.push(CredentialEntry {
                         id,
@@ -1325,7 +1418,17 @@ impl MultiTokenManager {
         // 收集所有凭据
         let credentials: Vec<KiroCredentials> = {
             let entries = self.entries.lock();
-            entries.iter().map(|e| e.credentials.clone()).collect()
+            entries
+                .iter()
+                .map(|e| {
+                    let mut cred = e.credentials.clone();
+                    cred.disabled = Some(e.disabled);
+                    cred.disabled_reason =
+                        disabled_reason_to_str(e.disabled_reason).map(|s| s.to_string());
+                    cred.failure_count = Some(e.failure_count);
+                    cred
+                })
+                .collect()
         };
 
         // 如果有存储后端，使用存储后端持久化
@@ -1414,6 +1517,7 @@ impl MultiTokenManager {
     /// * `id` - 凭据 ID（来自 CallContext）
     pub fn report_failure(&self, id: u64) -> bool {
         let mut entries = self.entries.lock();
+        let mut should_persist = false;
 
         let entry = match entries.iter_mut().find(|e| e.id == id) {
             Some(e) => e,
@@ -1433,6 +1537,7 @@ impl MultiTokenManager {
         if failure_count >= MAX_FAILURES_PER_CREDENTIAL {
             entry.disabled = true;
             entry.disabled_reason = Some(DisabledReason::TooManyFailures);
+            should_persist = true;
             tracing::error!("凭据 #{} 已连续失败 {} 次，已被禁用", id, failure_count);
 
             // 切换到优先级最高的可用凭据
@@ -1452,7 +1557,14 @@ impl MultiTokenManager {
                 );
             } else {
                 tracing::error!("所有凭据均已禁用！");
-                return false;
+                let has_available = false;
+                drop(entries);
+                if should_persist {
+                    if let Err(e) = self.persist_credentials() {
+                        tracing::warn!("禁用凭据后持久化失败: {}", e);
+                    }
+                }
+                return has_available;
             }
         }
 
@@ -1467,7 +1579,14 @@ impl MultiTokenManager {
         }
 
         // 检查是否还有可用凭据
-        entries.iter().any(|e| !e.disabled)
+        let has_available = entries.iter().any(|e| !e.disabled);
+        drop(entries);
+        if should_persist {
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("禁用凭据后持久化失败: {}", e);
+            }
+        }
+        has_available
     }
 
     /// 报告指定凭据额度已用尽
@@ -1513,20 +1632,30 @@ impl MultiTokenManager {
                 next.id,
                 next.credentials.priority
             );
-        {
-            let mut active_ids = self.active_ids.lock();
-            Self::sync_active_pool(
-                &mut active_ids,
-                &mut entries,
-                self.active_target.load(Ordering::Relaxed),
-                self.active_pool_max,
-            );
-        }
-            return true;
+            {
+                let mut active_ids = self.active_ids.lock();
+                Self::sync_active_pool(
+                    &mut active_ids,
+                    &mut entries,
+                    self.active_target.load(Ordering::Relaxed),
+                    self.active_pool_max,
+                );
+            }
+            let has_available = true;
+            drop(entries);
+            if let Err(e) = self.persist_credentials() {
+                tracing::warn!("禁用凭据后持久化失败: {}", e);
+            }
+            return has_available;
         }
 
         tracing::error!("所有凭据均已禁用！");
-        false
+        let has_available = false;
+        drop(entries);
+        if let Err(e) = self.persist_credentials() {
+            tracing::warn!("禁用凭据后持久化失败: {}", e);
+        }
+        has_available
     }
 
     /// 切换到优先级最高的可用凭据
@@ -1575,24 +1704,61 @@ impl MultiTokenManager {
     pub fn snapshot(&self) -> ManagerSnapshot {
         let entries = self.entries.lock();
         let current_id = *self.current_id.lock();
+        let active_ids = self.active_ids.lock().clone();
+        let active_set: std::collections::HashSet<u64> = active_ids.iter().copied().collect();
         let available = entries.iter().filter(|e| !e.disabled).count();
+        let in_flight = self.in_flight.load(Ordering::Relaxed);
+        let active_target = self.active_target.load(Ordering::Relaxed);
+        let per_active = if active_target > 0 {
+            (in_flight + active_target - 1) / active_target
+        } else {
+            0
+        };
+        let now = Instant::now();
 
         ManagerSnapshot {
             entries: entries
                 .iter()
-                .map(|e| CredentialEntrySnapshot {
-                    id: e.id,
-                    priority: e.credentials.priority,
-                    disabled: e.disabled,
-                    failure_count: e.failure_count,
-                    auth_method: e.credentials.auth_method.clone(),
-                    has_profile_arn: e.credentials.profile_arn.is_some(),
-                    expires_at: e.credentials.expires_at.clone(),
+                .map(|e| {
+                    let cooldown_remaining_secs = e.cooldown_until.and_then(|until| {
+                        if until > now {
+                            Some(until.duration_since(now).as_secs())
+                        } else {
+                            None
+                        }
+                    });
+                    CredentialEntrySnapshot {
+                        id: e.id,
+                        priority: e.credentials.priority,
+                        disabled: e.disabled,
+                        failure_count: e.failure_count,
+                        auth_method: e.credentials.auth_method.clone(),
+                        has_profile_arn: e.credentials.profile_arn.is_some(),
+                        expires_at: e.credentials.expires_at.clone(),
+                        is_active: active_set.contains(&e.id),
+                        request_count: e.request_count,
+                        rate_limited_count: e.rate_limited_count,
+                        cooldown_count: e.cooldown_count,
+                        cooldown_remaining_secs,
+                    }
                 })
                 .collect(),
             current_id,
             total: entries.len(),
             available,
+            active_pool_enabled: self.config.active_pool_enabled,
+            active_pool_min: self.active_pool_min,
+            active_pool_max: self.active_pool_max,
+            active_pool_target: active_target,
+            active_pool_size: active_ids.len(),
+            active_ids,
+            in_flight,
+            per_active,
+            scale_up_threshold: self.config.active_pool_scale_up_threshold,
+            scale_down_threshold: self.config.active_pool_scale_down_threshold,
+            scale_window_secs: self.config.active_pool_scale_window_secs,
+            cooldown_secs: self.config.active_pool_429_cooldown_secs,
+            target_429_rate: self.config.active_pool_target_429_rate,
         }
     }
 

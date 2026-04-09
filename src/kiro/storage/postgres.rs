@@ -72,6 +72,9 @@ impl PostgresCredentialStorage {
                 priority        INTEGER DEFAULT 0,
                 region          VARCHAR(32),
                 machine_id      VARCHAR(64),
+                disabled        BOOLEAN DEFAULT FALSE,
+                disabled_reason VARCHAR(32),
+                failure_count   INTEGER DEFAULT 0,
                 created_at      TIMESTAMPTZ DEFAULT NOW(),
                 updated_at      TIMESTAMPTZ DEFAULT NOW(),
                 deleted_at      TIMESTAMPTZ
@@ -81,6 +84,25 @@ impl PostgresCredentialStorage {
         );
 
         sqlx::query(&create_table_sql).execute(&self.pool).await?;
+
+        // 确保新增字段存在（兼容已存在的表）
+        let alter_sqls = [
+            format!(
+                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS disabled BOOLEAN DEFAULT FALSE",
+                self.table_name
+            ),
+            format!(
+                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS disabled_reason VARCHAR(32)",
+                self.table_name
+            ),
+            format!(
+                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS failure_count INTEGER DEFAULT 0",
+                self.table_name
+            ),
+        ];
+        for sql in &alter_sqls {
+            sqlx::query(sql).execute(&self.pool).await?;
+        }
 
         // 创建索引（每条语句单独执行，因为 PostgreSQL prepared statement 不支持多条语句）
         let index_sqls = [
@@ -125,7 +147,8 @@ impl CredentialStorage for PostgresCredentialStorage {
             r#"
             SELECT
                 id, access_token, refresh_token, profile_arn, expires_at,
-                auth_method, client_id, client_secret, priority, region, machine_id
+                auth_method, client_id, client_secret, priority, region, machine_id,
+                disabled, disabled_reason, failure_count
             FROM {}
             WHERE deleted_at IS NULL
             ORDER BY priority ASC, id ASC
@@ -153,6 +176,9 @@ impl CredentialStorage for PostgresCredentialStorage {
                     priority: row.get::<Option<i32>, _>("priority").unwrap_or(0) as u32,
                     region: row.get("region"),
                     machine_id: row.get("machine_id"),
+                    disabled: row.get::<Option<bool>, _>("disabled"),
+                    disabled_reason: row.get("disabled_reason"),
+                    failure_count: row.get::<Option<i32>, _>("failure_count").map(|v| v.max(0) as u32),
                 }
             })
             .collect();
@@ -173,8 +199,9 @@ impl CredentialStorage for PostgresCredentialStorage {
         let query = format!(
             r#"
             INSERT INTO {} (id, access_token, refresh_token, profile_arn, expires_at,
-                           auth_method, client_id, client_secret, priority, region, machine_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                           auth_method, client_id, client_secret, priority, region, machine_id,
+                           disabled, disabled_reason, failure_count)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (id) DO UPDATE SET
                 access_token = EXCLUDED.access_token,
                 refresh_token = EXCLUDED.refresh_token,
@@ -186,6 +213,9 @@ impl CredentialStorage for PostgresCredentialStorage {
                 priority = EXCLUDED.priority,
                 region = EXCLUDED.region,
                 machine_id = EXCLUDED.machine_id,
+                disabled = EXCLUDED.disabled,
+                disabled_reason = EXCLUDED.disabled_reason,
+                failure_count = EXCLUDED.failure_count,
                 updated_at = NOW()
             "#,
             self.table_name
@@ -203,6 +233,9 @@ impl CredentialStorage for PostgresCredentialStorage {
             .bind(credential.priority as i32)
             .bind(&credential.region)
             .bind(&credential.machine_id)
+            .bind(credential.disabled.unwrap_or(false))
+            .bind(&credential.disabled_reason)
+            .bind(credential.failure_count.unwrap_or(0) as i32)
             .execute(&self.pool)
             .await?;
 
@@ -224,8 +257,9 @@ impl CredentialStorage for PostgresCredentialStorage {
             let query = format!(
                 r#"
                 INSERT INTO {} (id, access_token, refresh_token, profile_arn, expires_at,
-                               auth_method, client_id, client_secret, priority, region, machine_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                               auth_method, client_id, client_secret, priority, region, machine_id,
+                               disabled, disabled_reason, failure_count)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
                 ON CONFLICT (id) DO UPDATE SET
                     access_token = EXCLUDED.access_token,
                     refresh_token = EXCLUDED.refresh_token,
@@ -237,6 +271,9 @@ impl CredentialStorage for PostgresCredentialStorage {
                     priority = EXCLUDED.priority,
                     region = EXCLUDED.region,
                     machine_id = EXCLUDED.machine_id,
+                    disabled = EXCLUDED.disabled,
+                    disabled_reason = EXCLUDED.disabled_reason,
+                    failure_count = EXCLUDED.failure_count,
                     updated_at = NOW()
                 "#,
                 self.table_name
@@ -254,6 +291,9 @@ impl CredentialStorage for PostgresCredentialStorage {
                 .bind(credential.priority as i32)
                 .bind(&credential.region)
                 .bind(&credential.machine_id)
+                .bind(credential.disabled.unwrap_or(false))
+                .bind(&credential.disabled_reason)
+                .bind(credential.failure_count.unwrap_or(0) as i32)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -313,6 +353,9 @@ CREATE TABLE IF NOT EXISTS kiro_credentials (
     priority        INTEGER DEFAULT 0,
     region          VARCHAR(32),
     machine_id      VARCHAR(64),
+    disabled        BOOLEAN DEFAULT FALSE,
+    disabled_reason VARCHAR(32),
+    failure_count   INTEGER DEFAULT 0,
     created_at      TIMESTAMPTZ DEFAULT NOW(),
     updated_at      TIMESTAMPTZ DEFAULT NOW(),
     deleted_at      TIMESTAMPTZ,

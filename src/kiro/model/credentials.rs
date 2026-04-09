@@ -57,6 +57,18 @@ pub struct KiroCredentials {
     /// 未配置时回退到 config.json 的 machineId；都未配置时由 refreshToken 派生
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+
+    /// 是否禁用（持久化状态）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+
+    /// 禁用原因（manual / too_many_failures / quota_exceeded）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+
+    /// 连续失败次数（持久化状态）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_count: Option<u32>,
 }
 
 /// 判断是否为零（用于跳过序列化）

@@ -16,6 +16,8 @@ pub struct CredentialsStatusResponse {
     pub current_id: u64,
     /// 各凭据状态列表
     pub credentials: Vec<CredentialStatusItem>,
+    /// 统计信息
+    pub stats: AdminStats,
 }
 
 /// 单个凭据的状态信息
@@ -38,6 +40,62 @@ pub struct CredentialStatusItem {
     pub auth_method: Option<String>,
     /// 是否有 Profile ARN
     pub has_profile_arn: bool,
+    /// 是否在活跃账号池中
+    pub is_active: bool,
+    /// 请求次数
+    pub request_count: u64,
+    /// 429 次数
+    pub rate_limited_count: u64,
+    /// 冷却次数
+    pub cooldown_count: u64,
+    /// 冷却剩余时间（秒）
+    pub cooldown_remaining_secs: Option<u64>,
+}
+
+// ============ 统计信息 ============
+
+/// Admin 统计信息响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminStats {
+    pub active_pool: ActivePoolStats,
+    pub requests: RequestStats,
+    pub thresholds: ThresholdStats,
+}
+
+/// 活跃账号池统计
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePoolStats {
+    pub enabled: bool,
+    pub min: usize,
+    pub max: usize,
+    pub target: usize,
+    pub size: usize,
+    pub active_ids: Vec<u64>,
+    pub in_flight: usize,
+    pub per_active: usize,
+}
+
+/// 请求统计
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestStats {
+    pub total: u64,
+    pub rate_limited: u64,
+    pub cooldown: u64,
+    pub rate_limited_ratio: f64,
+}
+
+/// 阈值配置
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThresholdStats {
+    pub scale_up: usize,
+    pub scale_down: usize,
+    pub window_secs: u64,
+    pub cooldown_secs: u64,
+    pub target_429_rate: f64,
 }
 
 // ============ 操作请求 ============

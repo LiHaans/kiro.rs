@@ -4,6 +4,7 @@ export interface CredentialsStatusResponse {
   available: number
   currentId: number
   credentials: CredentialStatusItem[]
+  stats: AdminStats
 }
 
 // 单个凭据状态
@@ -16,6 +17,43 @@ export interface CredentialStatusItem {
   expiresAt: string | null
   authMethod: string | null
   hasProfileArn: boolean
+  isActive: boolean
+  requestCount: number
+  rateLimitedCount: number
+  cooldownCount: number
+  cooldownRemainingSecs: number | null
+}
+
+export interface AdminStats {
+  activePool: ActivePoolStats
+  requests: RequestStats
+  thresholds: ThresholdStats
+}
+
+export interface ActivePoolStats {
+  enabled: boolean
+  min: number
+  max: number
+  target: number
+  size: number
+  activeIds: number[]
+  inFlight: number
+  perActive: number
+}
+
+export interface RequestStats {
+  total: number
+  rateLimited: number
+  cooldown: number
+  rateLimitedRatio: number
+}
+
+export interface ThresholdStats {
+  scaleUp: number
+  scaleDown: number
+  windowSecs: number
+  cooldownSecs: number
+  target429Rate: number
 }
 
 // 余额响应

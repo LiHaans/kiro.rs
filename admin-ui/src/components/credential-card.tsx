@@ -117,6 +117,9 @@ export function CredentialCard({ credential, onViewBalance }: CredentialCardProp
               {credential.isCurrent && (
                 <Badge variant="success">当前</Badge>
               )}
+              {credential.isActive && !credential.isCurrent && (
+                <Badge variant="secondary">活跃池</Badge>
+              )}
               {credential.disabled && (
                 <Badge variant="destructive">已禁用</Badge>
               )}
@@ -189,6 +192,28 @@ export function CredentialCard({ credential, onViewBalance }: CredentialCardProp
             <div>
               <span className="text-muted-foreground">Token 有效期：</span>
               <span className="font-medium">{formatExpiry(credential.expiresAt)}</span>
+            </div>
+            <div>
+              <span className="text-muted-foreground">请求数：</span>
+              <span className="font-medium">{credential.requestCount}</span>
+            </div>
+            <div>
+              <span className="text-muted-foreground">429 次数：</span>
+              <span className={credential.rateLimitedCount > 0 ? 'text-amber-600 font-medium' : ''}>
+                {credential.rateLimitedCount}
+              </span>
+            </div>
+            <div>
+              <span className="text-muted-foreground">冷却次数：</span>
+              <span className="font-medium">{credential.cooldownCount}</span>
+            </div>
+            <div>
+              <span className="text-muted-foreground">冷却剩余：</span>
+              <span className="font-medium">
+                {credential.cooldownRemainingSecs !== null
+                  ? `${credential.cooldownRemainingSecs}s`
+                  : '-'}
+              </span>
             </div>
             {credential.hasProfileArn && (
               <div className="col-span-2">
